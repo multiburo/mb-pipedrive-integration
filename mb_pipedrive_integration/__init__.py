@@ -13,6 +13,7 @@ from .exceptions import (
     PipedriveAPIError,
     PipedriveConfigError,
     PipedriveNetworkError,
+    PipedriveOrganizationLookupError,
     PipedriveValidationError,
 )
 
@@ -34,5 +35,6 @@ __all__ = [
     "PipedriveAPIError",
     "PipedriveConfigError",
     "PipedriveNetworkError",
+    "PipedriveOrganizationLookupError",
     "PipedriveValidationError",
 ]
