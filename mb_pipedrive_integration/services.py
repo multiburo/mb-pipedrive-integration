@@ -931,9 +931,46 @@ class PipedriveService:
             logger.error(f"❌ Error adding tags to deal {deal_id}: {e}")
             return False
 
-    def link_person_to_organization(self, person_id: int, organization_id: int) -> bool:
-        """Link a person to an organization in Pipedrive."""
+    @staticmethod
+    def _org_id_of(value: Any) -> Optional[int]:
+        """A person's org_id as an int: Pipedrive returns an int or a dict with 'value'/'id'."""
+        if isinstance(value, dict):
+            value = value.get("value", value.get("id"))
+        if value is None or value == "":
+            return None
         try:
+            return int(value)
+        except (TypeError, ValueError):
+            return None
+
+    def link_person_to_organization(self, person_id: int, organization_id: int, overwrite: bool = False) -> bool:
+        """
+        Link a person to an organization in Pipedrive.
+
+        The person is loaded first. Returns True when the person ends up in the organization
+        (including when it already was), False when it failed or was skipped. A person who already
+        belongs to another organization is only moved with overwrite=True. Never raises.
+        """
+        try:
+            response = self._make_request("GET", f"persons/{person_id}")
+            person = (response or {}).get("data")
+            if not isinstance(person, dict):
+                logger.error(f"❌ Could not load person {person_id}; not linking them to organization {organization_id}")
+                return False
+
+            current_org_id = self._org_id_of(person.get("org_id"))
+            target_org_id = self._org_id_of(organization_id)
+            if current_org_id is not None and current_org_id == target_org_id:
+                logger.info(f"Person {person_id} already belongs to organization {organization_id}")
+                return True
+
+            if current_org_id is not None and not overwrite:
+                logger.info(
+                    f"Skip linking person {person_id} to organization {organization_id}: "
+                    f"already in organization {current_org_id}"
+                )
+                return False
+
             update_data = {"org_id": organization_id}
             response = self._make_request("PUT", f"persons/{person_id}", update_data)
 
