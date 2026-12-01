@@ -1,6 +1,6 @@
 import logging
 import time
-from typing import Optional, Dict, Any, List, Union
+from typing import Optional, Dict, Any, FrozenSet, List, Union
 from urllib.parse import urlencode
 
 import requests
@@ -8,13 +8,19 @@ import requests
 from . import OrganizationData
 from .dataclasses import PipedriveConfig, DealData, ProductData, PersonData
 from .exceptions import (
+    PipedriveError,
     PipedriveAPIError,
     PipedriveNetworkError,
     PipedriveConfigError,
+    PipedriveOrganizationLookupError,
+    PipedriveValidationError,
     redact_api_token,
 )
 
 logger = logging.getLogger(__name__)
+
+# Page size for organization search and listing (Pipedrive's maximum for both)
+ORG_PAGE_LIMIT = 100
 
 
 class PipedriveService:
@@ -365,9 +371,9 @@ class PipedriveService:
             return None
 
     def find_organization_by_name(self, name: str) -> Optional[Dict[str, Any]]:
-        """Find an organization by name in Pipedrive"""
+        """Find an organization by name in Pipedrive (not used by any deal flow: orgs are matched by mb_id)"""
         try:
-            response = self._make_request("GET", f"organizations/search?term={name}")
+            response = self._make_request("GET", f"organizations/search?{urlencode({'term': name})}")
             if response and response.get("data", {}).get("items"):
                 # Pipedrive search returns items wrapped in 'item' objects
                 return response["data"]["items"][0]["item"]
@@ -376,16 +382,195 @@ class PipedriveService:
             logger.error(f"Error finding organization by name in Pipedrive: {e}")
             return None
 
+    # ------------------------------------------------------------------ #
+    # Organization lookup by mb_id (fail-closed)
+    # ------------------------------------------------------------------ #
+
+    @staticmethod
+    def _mb_id_tokens(value: Any) -> FrozenSet[str]:
+        """
+        Tokens of an mb_id field value: split on ',', stripped, lower-cased, blanks dropped.
+
+        CX merges organizations by concatenating their mb_ids ("uuid1, uuid2", sometimes cut at
+        255 chars), so a value matches an mb_id only when one of its tokens is exactly that
+        mb_id: "12" does not match "123", "B" matches "a, b", and a truncated last token never
+        matches.
+        """
+        if value is None:
+            return frozenset()
+        return frozenset(token.strip().lower() for token in str(value).split(",") if token.strip())
+
+    @staticmethod
+    def _is_active_org(org: Dict[str, Any]) -> bool:
+        """
+        False for an organization Pipedrive marks as deleted (active_flag false, or deleted).
+
+        When CX merges organizations the absorbed one is soft-deleted and may keep showing up in
+        the search index for a while, still holding the exact mb_id; it must never be chosen.
+        """
+        return org.get("active_flag", True) is not False and not org.get("deleted")
+
+    def _org_field_hash(self, field_key: str) -> Optional[str]:
+        return (self.config.custom_fields or {}).get(f"org_{field_key}")
+
+    def _org_lookup_request(self, endpoint: str, mb_id: str) -> Dict[str, Any]:
+        """GET for the organization lookup; any failure raises PipedriveOrganizationLookupError."""
+        try:
+            response = self._make_request("GET", endpoint)
+        except PipedriveNetworkError as e:
+            raise PipedriveOrganizationLookupError(
+                f"Network error looking up the organization: {e}", mb_id=mb_id, reason="network"
+            ) from e
+        except PipedriveAPIError as e:
+            raise PipedriveOrganizationLookupError(
+                # e.args[0] is the bare message: str(e) already carries "(HTTP <code>)"
+                f"Pipedrive error looking up the organization: {e.args[0] if e.args else e}",
+                mb_id=mb_id,
+                # A 429 that survived the internal retries is a transient, network-like failure
+                reason="network" if e.status_code == 429 else "lookup_failed",
+                status_code=e.status_code,
+                response_data=e.response_data,
+            ) from e
+        if response is None:
+            # _make_request returns None for a 2xx with success=false: that is not "not found"
+            raise PipedriveOrganizationLookupError(
+                "Organization lookup returned no usable response", mb_id=mb_id, reason="lookup_failed"
+            )
+        return response
+
+    def _sweep_organizations(
+            self, field_hash: str, wanted: str, mb_id: str, stop_at_first: bool = False
+    ) -> List[Dict[str, Any]]:
+        """
+        Page through every organization comparing field_hash by tokens. Authoritative (does not
+        depend on the search index). Raises PipedriveOrganizationLookupError on any failed page.
+        """
+        matches: List[Dict[str, Any]] = []
+        start = 0
+        while True:
+            query = urlencode({"start": start, "limit": ORG_PAGE_LIMIT})
+            response = self._org_lookup_request(f"organizations?{query}", mb_id)
+            organizations = response.get("data") or []
+            for org in organizations:
+                if (
+                        isinstance(org, dict)
+                        and self._is_active_org(org)
+                        and wanted in self._mb_id_tokens(org.get(field_hash))
+                ):
+                    matches.append(org)
+                    if stop_at_first:
+                        return matches
+
+            pagination = (response.get("additional_data") or {}).get("pagination") or {}
+            if not organizations or not pagination.get("more_items_in_collection", False):
+                return matches
+            next_start = pagination.get("next_start")
+            start = next_start if isinstance(next_start, int) and next_start > start else start + ORG_PAGE_LIMIT
+
+    def find_organizations_by_mb_id(self, mb_id: str) -> List[Dict[str, Any]]:
+        """
+        Every organization whose mb_id field contains mb_id as a whole token, sorted by id.
+
+        1. organizations/search on custom fields (cheap, may return false positives and may lag);
+        2. each candidate whose search values contain the token is confirmed with GET organizations/{id};
+        3. if none is confirmed, an authoritative paginated sweep of all organizations.
+
+        Deleted organizations (active_flag false) are never returned.
+
+        Fails closed: raises PipedriveOrganizationLookupError when it cannot tell (reason "config",
+        "network" or "lookup_failed") and PipedriveValidationError for an empty mb_id. It never
+        reports "not found" because a request failed.
+        """
+        term = str(mb_id if mb_id is not None else "").strip()
+        wanted = term.lower()
+        if not wanted:
+            raise PipedriveValidationError("mb_id cannot be empty", field_name="mb_id")
+
+        field_hash = self._org_field_hash("mb_id")
+        if not field_hash:
+            raise PipedriveOrganizationLookupError(
+                "No mapping for custom field 'org_mb_id' in config.custom_fields; cannot look up organizations",
+                mb_id=term,
+                reason="config",
+            )
+
+        matches: Dict[int, Dict[str, Any]] = {}
+
+        # Pipedrive requires a 2-character term when exact_match is false; shorter ids go straight to the sweep
+        if len(term) >= 2:
+            query = urlencode(
+                {"term": term, "fields": "custom_fields", "exact_match": "false", "limit": ORG_PAGE_LIMIT}
+            )
+            response = self._org_lookup_request(f"organizations/search?{query}", term)
+            items = (response.get("data") or {}).get("items") or []
+
+            candidate_ids: List[int] = []
+            for entry in items:
+                item = (entry or {}).get("item") or {}
+                org_id = item.get("id")
+                if org_id is None or org_id in candidate_ids:
+                    continue
+                values = item.get("custom_fields") or []
+                if not isinstance(values, list):
+                    values = [values]
+                if any(
+                        wanted in self._mb_id_tokens(value.get("value") if isinstance(value, dict) else value)
+                        for value in values
+                ):
+                    candidate_ids.append(org_id)
+
+            for org_id in candidate_ids:
+                org = self._org_lookup_request(f"organizations/{org_id}", term).get("data")
+                if not isinstance(org, dict):
+                    raise PipedriveOrganizationLookupError(
+                        f"Organization {org_id} could not be loaded to confirm its mb_id",
+                        mb_id=term,
+                        reason="lookup_failed",
+                    )
+                if not self._is_active_org(org):
+                    logger.info(f"Organization {org_id} matches mb_id={term} but is deleted; ignoring it")
+                    continue
+                if wanted in self._mb_id_tokens(org.get(field_hash)):
+                    matches[org["id"]] = org
+
+        if not matches:
+            for org in self._sweep_organizations(field_hash, wanted, term):
+                matches[org["id"]] = org
+
+        return [matches[org_id] for org_id in sorted(matches)]
+
+    def _pick_organization(self, matches: List[Dict[str, Any]], mb_id: str) -> Optional[Dict[str, Any]]:
+        """
+        Deterministic choice among organizations sharing an mb_id token: those whose field holds
+        exactly that single token first, then the lowest id. Logs a warning on a tie.
+        """
+        if not matches:
+            return None
+        if len(matches) == 1:
+            return matches[0]
+
+        wanted = str(mb_id).strip().lower()
+        field_hash = self._org_field_hash("mb_id")
+        exact = [org for org in matches if field_hash and self._mb_id_tokens(org.get(field_hash)) == {wanted}]
+        chosen = min(exact or matches, key=lambda org: org["id"])
+        logger.warning(
+            f"{len(matches)} Pipedrive organizations share mb_id={wanted} "
+            f"(ids {sorted(org['id'] for org in matches)}); using {chosen['id']}"
+        )
+        return chosen
+
     def find_organization_by_custom_field(self, field_key: str, field_value: str) -> Optional[Dict[str, Any]]:
         """
-        Find an organization by any custom field value.
+        Find an organization by any custom field value, compared by whole comma-separated tokens
+        (case-insensitive), so merged values like "a, b" match "b".
 
         Args:
             field_key: The custom field key (e.g., 'mb_id', 'external_id', 'uuid')
             field_value: The value to search for
 
         Returns:
-            Organization dict if found, None otherwise
+            Organization dict if found, None otherwise (also on errors; use
+            find_organizations_by_mb_id to tell "not found" from "could not check")
         """
         try:
             if not self.config.custom_fields:
@@ -393,60 +578,113 @@ class PipedriveService:
                 return None
 
             # Map the field key to Pipedrive's custom field hash
-            pipedrive_field_key = self.config.custom_fields.get(f"org_{field_key}")
+            pipedrive_field_key = self._org_field_hash(field_key)
             if not pipedrive_field_key:
                 logger.warning(f"No mapping found for custom field 'org_{field_key}'")
                 return None
 
-            # Use pagination for better performance
-            start = 0
-            limit = 100  # Pipedrive's recommended limit
+            wanted = str(field_value if field_value is not None else "").strip().lower()
+            if not wanted:
+                return None
 
-            while True:
-                response = self._make_request("GET", f"organizations?start={start}&limit={limit}")
-                if not response or "data" not in response:
-                    break
-
-                organizations = response["data"]
-                if not organizations:  # No more data
-                    break
-
-                # Search through this batch
-                for org in organizations:
-                    if org.get(pipedrive_field_key) == field_value:
-                        logger.info(
-                            f"Found organization by {field_key}={field_value}: {org.get('name')} (ID: {org.get('id')})")
-                        return org
-
-                # Check if there are more pages
-                additional_data = response.get("additional_data", {})
-                pagination = additional_data.get("pagination", {})
-                if not pagination.get("more_items_in_collection", False):
-                    break
-
-                start += limit
+            found = self._sweep_organizations(pipedrive_field_key, wanted, str(field_value), stop_at_first=True)
+            if found:
+                org = found[0]
+                logger.info(
+                    f"Found organization by {field_key}={field_value}: {org.get('name')} (ID: {org.get('id')})")
+                return org
 
             logger.info(f"No organization found with {field_key}={field_value}")
             return None
 
-        except Exception as e:
+        except PipedriveError as e:
             logger.error(f"Error finding organization by {field_key}={field_value}: {e}")
             return None
 
+    def find_organization_by_mb_id_or_raise(self, mb_id: str) -> Optional[Dict[str, Any]]:
+        """
+        The organization for this mb_id (deterministic tie-break), or None if there is none.
+        Raises PipedriveOrganizationLookupError / PipedriveValidationError when it cannot tell.
+        """
+        return self._pick_organization(self.find_organizations_by_mb_id(mb_id), mb_id)
+
     def find_organization_by_mb_id(self, mb_id: str) -> Optional[Dict[str, Any]]:
-        """Find organization by Multiburo ID"""
-        return self.find_organization_by_custom_field("mb_id", mb_id)
+        """Find organization by Multiburo ID; None when not found or when the lookup failed"""
+        try:
+            return self.find_organization_by_mb_id_or_raise(mb_id)
+        except PipedriveError as e:
+            logger.error(f"Error finding organization by mb_id={mb_id}: {e}")
+            return None
 
     def get_or_create_organization(self, org_data: OrganizationData) -> Optional[Dict[str, Any]]:
-        """Get existing organization or create new one"""
+        """
+        The organization identified by org_data's mb_id, created only when it is confirmed absent.
 
-        if org_data.custom_fields and "mb_id" in org_data.custom_fields:
-            mb_id = org_data.custom_fields["mb_id"]
-            existing_org = self.find_organization_by_mb_id(mb_id)
-            if existing_org:
-                return existing_org
+        - Without mb_id: None, with no request. Organizations are never matched or created by name.
+        - mb_id containing ',': PipedriveValidationError (ambiguous).
+        - mb_id listed in config.internal_org_mb_ids: None (internal organizations never go on a deal).
+        - One or more matches: the existing one (deterministic tie-break, see _pick_organization).
+        - No match: created with that mb_id.
 
-        return self.create_organization(org_data)
+        Raises PipedriveOrganizationLookupError when the lookup failed or creating it failed; in
+        that case nothing was created and it is safe to retry.
+        """
+        mb_id = org_data.mb_id
+        if not mb_id:
+            logger.warning(
+                "Organization has no mb_id; not searching or creating it by name, the deal goes without one"
+            )
+            return None
+
+        if "," in mb_id:
+            raise PipedriveValidationError(
+                "Organization mb_id must be a single id", field_name="mb_id", field_value=mb_id
+            )
+
+        if self.config.is_internal_org_mb_id(mb_id):
+            logger.info(f"Organization mb_id={mb_id} is internal; not using it")
+            return None
+
+        matches = self.find_organizations_by_mb_id(mb_id)
+        if matches:
+            return self._pick_organization(matches, mb_id)
+
+        organization = self.create_organization(org_data)
+        if not organization:
+            raise PipedriveOrganizationLookupError(
+                "Organization not found and could not be created", mb_id=mb_id, reason="create_failed"
+            )
+        return self._settle_created_organization(organization, mb_id)
+
+    def _settle_created_organization(self, created: Dict[str, Any], mb_id: str) -> Dict[str, Any]:
+        """
+        Look the mb_id up again right after creating its organization.
+
+        There is no lock between "no match" and the POST, so two workers resolving the same new
+        mb_id at once can each create one. Re-reading and applying the same deterministic
+        tie-break makes them converge on the same organization (the lowest id) instead of each
+        using its own. The extra organization stays in Pipedrive for CX to merge; a warning is
+        logged. If the re-read fails, the organization just created is used.
+        """
+        try:
+            matches = {org["id"]: org for org in self.find_organizations_by_mb_id(mb_id)}
+        except PipedriveError as e:
+            logger.warning(
+                f"Could not re-check mb_id={mb_id} after creating organization {created.get('id')}; "
+                f"using it: {e}"
+            )
+            return created
+
+        matches.setdefault(created["id"], created)
+        if len(matches) == 1:
+            return created
+
+        chosen = self._pick_organization([matches[org_id] for org_id in sorted(matches)], mb_id) or created
+        logger.warning(
+            f"Organization {created.get('id')} was created for mb_id={mb_id} while another one already "
+            f"existed or was created concurrently; using {chosen['id']}"
+        )
+        return chosen
 
     def create_deal(self, deal_data: DealData) -> Optional[Dict[str, Any]]:
         """Create a deal in Pipedrive based on deal data"""
