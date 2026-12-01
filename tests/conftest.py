@@ -15,7 +15,10 @@ def mock_config():
         custom_fields={
             "folder_number": "test_folder_field",
             "folder_id": "test_folder_id_field",
+            "org_mb_id": "org_mb_hash",
         },
+        internal_email_domains=("multiburo.com.mx",),
+        internal_org_mb_ids=frozenset({"internal-org-uuid"}),
     )
 
 

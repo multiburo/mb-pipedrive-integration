@@ -1,9 +1,24 @@
 import os
 import re
 from dataclasses import dataclass, field
-from typing import Optional, Dict, Union, List
+from typing import Any, Dict, FrozenSet, Iterable, List, Optional, Tuple, Union
 
 from .exceptions import PipedriveConfigError, PipedriveValidationError
+
+
+def _as_iterable(value: Any) -> Iterable[Any]:
+    """A list/tuple/set as is; a single string as a comma-separated list; None as empty."""
+    if value is None:
+        return ()
+    if isinstance(value, str):
+        return _split_csv(value)
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return value
+    return (value,)
+
+
+def _split_csv(value: Optional[str]) -> List[str]:
+    return [item.strip() for item in (value or "").split(",") if item.strip()]
 
 
 @dataclass
@@ -35,6 +50,15 @@ class OrganizationData:
     def __post_init__(self) -> None:
         if not self.name or not self.name.strip():
             raise PipedriveValidationError("Organization name cannot be empty")
+
+    @property
+    def mb_id(self) -> Optional[str]:
+        """The Multiburo organization id (custom_fields['mb_id']), stripped; None if absent or blank."""
+        value: Any = (self.custom_fields or {}).get("mb_id")
+        if value is None:
+            return None
+        text = str(value).strip()
+        return text or None
 
 
 @dataclass
@@ -104,6 +128,11 @@ class PipedriveConfig:
     default_stage_id: str = "1"
     custom_fields: Optional[Dict[str, str]] = None
     product_mappings: Optional[Dict[str, str]] = None
+    # Email domains of Multiburo staff/lawyers (e.g. "multiburo.com.mx"): such advisors are never
+    # linked to a client organization
+    internal_email_domains: Tuple[str, ...] = ()
+    # mb_ids (platform Organization UUIDs) of internal organizations: never used as a deal's org
+    internal_org_mb_ids: FrozenSet[str] = frozenset()
 
     def __post_init__(self) -> None:
         if not self.domain or not self.domain.strip():
@@ -111,6 +140,39 @@ class PipedriveConfig:
 
         if not self.api_token or not self.api_token.strip():
             raise PipedriveConfigError("Pipedrive API token cannot be empty")
+
+        self.internal_email_domains = tuple(
+            dict.fromkeys(
+                domain
+                for domain in (
+                    str(item).strip().lower().lstrip("@")
+                    for item in _as_iterable(self.internal_email_domains)
+                )
+                if domain
+            )
+        )
+        self.internal_org_mb_ids = frozenset(
+            mb_id
+            for mb_id in (str(item).strip().lower() for item in _as_iterable(self.internal_org_mb_ids))
+            if mb_id
+        )
+
+    def is_internal_email(self, email: Optional[str]) -> bool:
+        """True when the email's domain (exact, after the last '@') is an internal domain."""
+        if not email or not self.internal_email_domains:
+            return False
+        text = str(email).strip().lower()
+        if "@" not in text:
+            return False
+        domain = text.rsplit("@", 1)[1]
+        return bool(domain) and domain in self.internal_email_domains
+
+    def is_internal_org_mb_id(self, mb_id: Optional[str]) -> bool:
+        """True when mb_id (case-insensitive) belongs to an internal organization."""
+        if mb_id is None:
+            return False
+        text = str(mb_id).strip().lower()
+        return bool(text) and text in self.internal_org_mb_ids
 
     @property
     def base_url(self) -> str:
@@ -152,7 +214,14 @@ class PipedriveConfig:
             default_pipeline_id=settings_dict.get('PIPEDRIVE_DEFAULT_PIPELINE_ID', '1'),
             default_stage_id=settings_dict.get('PIPEDRIVE_DEFAULT_STAGE_ID', '1'),
             custom_fields=settings_dict.get('PIPEDRIVE_CUSTOM_FIELDS', None),
-            product_mappings=settings_dict.get('PIPEDRIVE_PRODUCT_MAPPINGS', None)
+            product_mappings=settings_dict.get('PIPEDRIVE_PRODUCT_MAPPINGS', None),
+            # Optional: absent settings mean "no internal domains / organizations"
+            internal_email_domains=tuple(
+                _as_iterable(settings_dict.get('PIPEDRIVE_INTERNAL_EMAIL_DOMAINS'))
+            ),
+            internal_org_mb_ids=frozenset(
+                _as_iterable(settings_dict.get('PIPEDRIVE_INTERNAL_ORG_MB_IDS'))
+            ),
         )
 
     @classmethod
@@ -175,5 +244,7 @@ class PipedriveConfig:
             default_pipeline_id=os.getenv("PIPEDRIVE_DEFAULT_PIPELINE_ID", "1"),
             default_stage_id=os.getenv("PIPEDRIVE_DEFAULT_STAGE_ID", "1"),
             custom_fields=None,
-            product_mappings=None
+            product_mappings=None,
+            internal_email_domains=tuple(_split_csv(os.getenv("PIPEDRIVE_INTERNAL_EMAIL_DOMAINS"))),
+            internal_org_mb_ids=frozenset(_split_csv(os.getenv("PIPEDRIVE_INTERNAL_ORG_MB_IDS"))),
         )
