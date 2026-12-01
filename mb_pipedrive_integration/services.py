@@ -43,9 +43,18 @@ class PipedriveService:
             method: str,
             endpoint: str,
             data: Optional[dict[str, Any]] = None,
-            max_retries: int = 3
+            max_retries: int = 3,
+            retry_network_errors: bool = True,
     ) -> Optional[Dict[str, Any]]:
-        """Make a request to Pipedrive API with retry logic and proper error handling"""
+        """
+        Make a request to Pipedrive API with retry logic and proper error handling.
+
+        retry_network_errors=False is for non-idempotent requests (POST organizations, POST deals):
+        a read timeout or a dropped connection may happen after Pipedrive already processed the
+        request, so resending it could create a duplicate. Those requests only retry a 429 (which
+        Pipedrive did not process) and a connect timeout (the request never left); any other
+        timeout or connection error raises PipedriveNetworkError right away.
+        """
         url = f"{self.base_url}/{endpoint}"
         # Token goes in a header, never in the URL, so request errors cannot echo it.
         # Redirects are not followed: requests would resend this header to the new host
@@ -122,7 +131,14 @@ class PipedriveService:
                     logger.warning(f"Unexpected response status {response.status_code}: {response.reason}")
                     return None
 
-            except requests.exceptions.Timeout:
+            except requests.exceptions.Timeout as e:
+                may_have_been_processed = not isinstance(e, requests.exceptions.ConnectTimeout)
+                if not retry_network_errors and may_have_been_processed:
+                    raise PipedriveNetworkError(
+                        "Request timeout; not retried because the request may have been processed",
+                        original_error=e,
+                        retry_count=attempt + 1
+                    )
                 if attempt < max_retries - 1:
                     wait_time = 2 ** attempt
                     logger.warning(f"Request timeout, retrying in {wait_time}s (attempt {attempt + 1})")
@@ -135,6 +151,12 @@ class PipedriveService:
                     )
 
             except requests.exceptions.ConnectionError as e:
+                if not retry_network_errors:
+                    raise PipedriveNetworkError(
+                        "Connection error; not retried because the request may have been processed",
+                        original_error=e,
+                        retry_count=attempt + 1
+                    )
                 if attempt < max_retries - 1:
                     wait_time = 2 ** attempt
                     logger.warning(f"Connection error, retrying in {wait_time}s (attempt {attempt + 1})")
@@ -356,7 +378,11 @@ class PipedriveService:
                     if pipedrive_field_key:
                         organization_data[pipedrive_field_key] = field_value
 
-            response = self._make_request("POST", "organizations", organization_data)
+            # Not resent on a timeout: the first POST may have created it. get_or_create_organization
+            # then raises create_failed and the next attempt finds it by mb_id instead
+            response = self._make_request(
+                "POST", "organizations", organization_data, retry_network_errors=False
+            )
 
             if response and "data" in response:
                 organization = response["data"]
@@ -740,7 +766,8 @@ class PipedriveService:
                 pipedrive_deal_data[custom_fields["multiexpediente_url"]] = deal_data.multiexpediente_url
 
             # Create the deal
-            response = self._make_request("POST", "deals", pipedrive_deal_data)
+            # Not resent on a timeout: the first POST may have created the deal
+            response = self._make_request("POST", "deals", pipedrive_deal_data, retry_network_errors=False)
 
             if response and response.get("success"):
                 created_deal = response["data"]
