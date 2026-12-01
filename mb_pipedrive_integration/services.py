@@ -715,19 +715,45 @@ class PipedriveService:
     def create_deal(self, deal_data: DealData) -> Optional[Dict[str, Any]]:
         """Create a deal in Pipedrive based on deal data"""
         try:
+            # Organization FIRST, before any person: resolved by mb_id only. None when there is no
+            # mb_id or it is internal. A PipedriveOrganizationLookupError propagates (see below)
+            # before any POST persons or POST /deals, so a retry cannot duplicate the persons that
+            # get_or_create_person cannot deduplicate (no email -> always created)
+            organization = None
+            if deal_data.organization:
+                try:
+                    organization = self.get_or_create_organization(deal_data.organization)
+                except PipedriveValidationError as e:
+                    # Bad data from the caller (e.g. several mb_ids); retrying would not help
+                    logger.warning(f"Invalid organization for deal '{deal_data.title}', creating it without one: {e}")
+                    organization = None
+                except PipedriveOrganizationLookupError as e:
+                    if e.reason != "config":
+                        raise
+                    # A missing org_mb_id mapping is permanent: retrying would never succeed and
+                    # every deal would be lost. Create the deal without an organization instead
+                    logger.error(
+                        f"Organizations cannot be resolved (PIPEDRIVE_CUSTOM_FIELDS['org_mb_id'] is not "
+                        f"configured); creating deal '{deal_data.title}' without one: {e}"
+                    )
+                    organization = None
+
             # Create or get persons with appropriate tags
             tenant_person = self._person_for_deal("tenant", deal_data.tenant)
             advisor_person = self._person_for_deal("advisor", deal_data.advisor)
             landlord_person = self._person_for_deal("landlord", deal_data.landlord)
             guarantor_person = self._person_for_deal("guarantor", deal_data.guarantor)
 
-            # Create or get organization
-            organization = None
-            if deal_data.organization:
-                organization = self.get_or_create_organization(deal_data.organization)
-
             if advisor_person and organization:
-                self.link_person_to_organization(advisor_person["id"], organization["id"])
+                advisor_email = deal_data.advisor.email if deal_data.advisor else None
+                if self.config.is_internal_email(advisor_email):
+                    logger.info(
+                        f"Advisor person {advisor_person['id']} is internal staff; not linking them to "
+                        f"organization {organization['id']}"
+                    )
+                else:
+                    # Never moves an advisor who already belongs to another organization
+                    self.link_person_to_organization(advisor_person["id"], organization["id"], overwrite=False)
 
             # Prepare deal data
             pipedrive_deal_data = {
@@ -781,6 +807,10 @@ class PipedriveService:
                 logger.error(f"Failed to create deal in Pipedrive: {response}")
                 return None
 
+        except PipedriveOrganizationLookupError:
+            # The organization could not be resolved with certainty: no deal was created and the
+            # caller should retry later, so it is not swallowed as a plain failure
+            raise
         except (PipedriveAPIError, PipedriveNetworkError) as e:
             logger.error(f"Error creating deal in Pipedrive: {str(e)}")
             return None
