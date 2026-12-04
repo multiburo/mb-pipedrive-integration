@@ -123,6 +123,78 @@ except PipedriveConfigError as e:
     print(f"Configuration Error: {e}")
 ```
 
+## Organizations (since 1.3.0)
+
+A deal's organization is the advisor's Multiburo organization, identified in Pipedrive by the
+`mb_id` custom field (`PIPEDRIVE_CUSTOM_FIELDS["org_mb_id"]`). Organizations are never matched or
+created by name.
+
+- `mb_id` values are compared by whole comma-separated tokens, case-insensitively, so organizations
+  merged by CX (`"uuid1, uuid2"`) are found by either id. A truncated last token does not match.
+- `find_organizations_by_mb_id(mb_id)` searches `organizations/search`, confirms each candidate
+  with `GET organizations/{id}` and, if none is confirmed, sweeps every organization. It returns
+  all matches sorted by id and raises `PipedriveOrganizationLookupError` when it cannot tell.
+- When several organizations share the `mb_id`, the one whose value is exactly that single id
+  wins, then the lowest id. A warning is logged.
+- Deleted organizations (`active_flag` false) are never used, even while the search index still
+  returns them (e.g. the organization CX absorbed in a merge). A search candidate that answers
+  404/410 (purged) is skipped too; the other candidates or the sweep decide.
+- `PIPEDRIVE_CUSTOM_FIELDS["org_mb_id"]` is required for any of this. Without it,
+  `get_or_create_organization` raises `PipedriveOrganizationLookupError(reason="config")`, and
+  `create_deal` logs an error and creates the deal without an organization (retrying would never
+  succeed). Make sure every environment defines it.
+- No `POST` is resent after a read timeout or a dropped connection (only after a 429 or a connect
+  timeout), because Pipedrive may already have processed it: a resent person, product line (which
+  changes the deal value), note or activity would be duplicated. `GET`, `PUT` and `DELETE` keep
+  retrying. A lost `POST organizations` raises `reason="create_failed"`; the next attempt finds the
+  organization by `mb_id`. A lost `POST deals` (or `POST persons` while building the deal) makes
+  `create_deal` return `None`.
+
+#### Known limitation: concurrent creation
+
+There is no lock between "no organization has this `mb_id`" and `POST organizations`. Two workers
+resolving the same new `mb_id` at the same time can each create one. Right after creating it,
+`get_or_create_organization` re-reads the `mb_id` with the authoritative paginated sweep (never
+`organizations/search`, whose index lags and can hold only one of the two) and applies the same
+tie-break, so both workers end up using the same organization (the lowest id) and a warning is
+logged; the extra, empty organization stays in Pipedrive for CX to merge. If that re-read fails
+(e.g. a 429), it raises a retryable `PipedriveOrganizationLookupError` instead of keeping its own
+organization: no deal was created and the retry converges. To avoid it altogether,
+serialize calls per `mb_id` in the consumer (e.g. `cache.add(f"pd-org:{mb_id}", ...)` around
+`create_deal`).
+
+### Optional settings
+
+```python
+# Django settings (or comma-separated environment variables with the same names)
+PIPEDRIVE_INTERNAL_EMAIL_DOMAINS = ["multiburo.com.mx"]  # staff/lawyers: never linked to an org
+PIPEDRIVE_INTERNAL_ORG_MB_IDS = ["<uuid>", ...]          # internal orgs: never used on a deal
+```
+
+Both default to empty. Domains match exactly (after the last `@`), lower-cased and without a
+leading `@`; mb_ids are lower-cased.
+
+### Behaviour changes in 1.3.0
+
+1. `get_or_create_organization` without an `mb_id` returns `None` (it used to create the
+   organization by name). It also returns `None` for an internal `mb_id`, and raises
+   `PipedriveValidationError` for an `mb_id` containing `,`.
+2. `get_or_create_organization` and `create_deal` can raise `PipedriveOrganizationLookupError`
+   (a subclass of `PipedriveAPIError`, with `.mb_id` and `.reason`: `lookup_failed`, `network`,
+   `config` or `create_failed`). It means the organization could not be resolved with certainty:
+   no organization and no deal were created, and it is safe to retry. Every other `create_deal`
+   error still returns `None`.
+3. `link_person_to_organization(person_id, org_id, overwrite=False)` reads the person first and no
+   longer moves a person who already belongs to another organization unless `overwrite=True`.
+   `create_deal` always links with `overwrite=False`, and never links an advisor whose email is in
+   an internal domain or when `DealData.link_advisor_to_organization` is `False` (new, default
+   `True`: for a caller that knows the advisor is internal by something the library cannot see,
+   such as a secondary email). The organization still goes on the deal.
+
+`find_organization_by_mb_id` and `find_organization_by_custom_field` keep returning `None` on
+errors; `find_organization_by_mb_id_or_raise` propagates them. The deal owner is not set by the
+library.
+
 ## Development
 
 ### Running Tests

@@ -69,6 +69,46 @@ class PipedriveAPIError(PipedriveError):
         return base_message
 
 
+class PipedriveOrganizationLookupError(PipedriveAPIError):
+    """
+    The organization for an mb_id could not be resolved with certainty.
+
+    Raised when the lookup itself failed (HTTP error, success=false, network error, missing
+    org_mb_id mapping) or when the lookup confirmed there is none and creating it failed.
+    When this is raised no deal was created, so it is safe to retry. No organization was
+    created either, except when the re-check right after creating one failed: that (empty)
+    organization stays, and the retry's lookup finds it and converges on the lowest id.
+
+    reason is one of:
+      - "lookup_failed": HTTP 3xx/4xx/5xx, success=false or an unusable page
+      - "network": timeout / connection error / rate limit after the internal retries
+      - "config": config.custom_fields has no "org_mb_id" mapping
+      - "create_failed": the lookup found none and POST organizations failed
+    """
+
+    REASONS = ("lookup_failed", "network", "config", "create_failed")
+
+    def __init__(
+        self,
+        message: str,
+        mb_id: Optional[str] = None,
+        reason: str = "lookup_failed",
+        status_code: Optional[int] = None,
+        response_data: Optional[dict[str, Any]] = None,
+    ) -> None:
+        super().__init__(message, status_code=status_code, response_data=response_data)
+        self.mb_id = mb_id
+        self.reason = reason
+
+    def __str__(self) -> str:
+        # The message usually wraps another PipedriveAPIError that already says "HTTP <code>";
+        # only append the suffix when it is not there yet.
+        base_message = Exception.__str__(self)
+        if self.status_code and f"HTTP {self.status_code}" not in base_message:
+            return f"{base_message} (HTTP {self.status_code})"
+        return base_message
+
+
 class PipedriveNetworkError(PipedriveError):
     """Exception raised when there's a network connectivity issue"""
 

@@ -13,10 +13,11 @@ from .exceptions import (
     PipedriveAPIError,
     PipedriveConfigError,
     PipedriveNetworkError,
+    PipedriveOrganizationLookupError,
     PipedriveValidationError,
 )
 
-__version__ = "1.2.5"
+__version__ = "1.3.0"
 __author__ = "Multiburo"
 __email__ = "gerardo.gornes@multiburo.com"
 
@@ -34,5 +35,6 @@ __all__ = [
     "PipedriveAPIError",
     "PipedriveConfigError",
     "PipedriveNetworkError",
+    "PipedriveOrganizationLookupError",
     "PipedriveValidationError",
 ]

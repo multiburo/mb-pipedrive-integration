@@ -751,6 +751,13 @@ class TestPipedriveService:
         """Test the convenience method for finding by mb_id"""
         mock_service.config.custom_fields = {"org_mb_id": "hash123"}
 
+        # Search index has nothing yet; the authoritative sweep finds it
+        responses.add(
+            responses.GET,
+            f"{mock_service.base_url}/organizations/search",
+            json={"success": True, "data": {"items": []}},
+            status=200
+        )
         responses.add(
             responses.GET,
             f"{mock_service.base_url}/organizations",
@@ -848,7 +855,13 @@ class TestPipedriveService:
         """Test get_or_create finds existing organization by mb_id"""
         mock_service.config.custom_fields = {"org_mb_id": "hash123"}
 
-        # Mock find_organization_by_mb_id (found)
+        # Mock find_organization_by_mb_id: search misses, the sweep finds it
+        responses.add(
+            responses.GET,
+            f"{mock_service.base_url}/organizations/search",
+            json={"success": True, "data": {"items": []}},
+            status=200
+        )
         responses.add(
             responses.GET,
             f"{mock_service.base_url}/organizations",
@@ -870,14 +883,21 @@ class TestPipedriveService:
         assert result is not None
         assert result["id"] == 500
         assert result["name"] == "Existing Org"
-        assert len(responses.calls) == 1  # Only search call, no create call
+        assert len(responses.calls) == 2  # Search + sweep, no create call
+        assert not [c for c in responses.calls if c.request.method == "POST"]
 
     @responses.activate
     def test_get_or_create_organization_creates_when_not_found(self, mock_service):
         """Test get_or_create creates organization when not found by mb_id"""
         mock_service.config.custom_fields = {"org_mb_id": "hash123"}
 
-        # Mock find_organization_by_mb_id (not found)
+        # Mock find_organization_by_mb_id (not found by search nor by the sweep)
+        responses.add(
+            responses.GET,
+            f"{mock_service.base_url}/organizations/search",
+            json={"success": True, "data": {"items": []}},
+            status=200
+        )
         responses.add(
             responses.GET,
             f"{mock_service.base_url}/organizations",
@@ -910,28 +930,18 @@ class TestPipedriveService:
         assert result is not None
         assert result["id"] == 600
         assert result["name"] == "New Org"
-        assert len(responses.calls) == 2  # Search + create calls
+        # Search + sweep + create, then an authoritative sweep (never search) to settle a concurrent create
+        assert len(responses.calls) == 4
 
     @responses.activate
-    def test_get_or_create_organization_no_mb_id_creates_directly(self, mock_service):
-        """Test get_or_create creates directly when no mb_id provided"""
-        responses.add(
-            responses.POST,
-            f"{mock_service.base_url}/organizations",
-            json={
-                "success": True,
-                "data": {"id": 700, "name": "No MB ID Org"}
-            },
-            status=200
-        )
-
+    def test_get_or_create_organization_no_mb_id_returns_none(self, mock_service):
+        """Without mb_id an organization is never searched or created by name (MB-732)"""
         org_data = OrganizationData(name="No MB ID Org")  # No custom_fields
 
         result = mock_service.get_or_create_organization(org_data)
 
-        assert result is not None
-        assert result["id"] == 700
-        assert len(responses.calls) == 1  # Only create call, no search
+        assert result is None
+        assert len(responses.calls) == 0
 
 
 class TestPersonOrganizationLinking:
@@ -942,6 +952,13 @@ class TestPersonOrganizationLinking:
         """Test successfully linking person to organization"""
         person_id = 123
         org_id = 456
+
+        responses.add(
+            responses.GET,
+            f"{mock_service.base_url}/persons/{person_id}",
+            json={"success": True, "data": {"id": person_id, "org_id": None}},
+            status=200
+        )
 
         responses.add(
             responses.PUT,
@@ -961,8 +978,8 @@ class TestPersonOrganizationLinking:
 
         assert result is True
 
-        # Verify request data
-        request_body = responses.calls[0].request.body
+        # Verify request data (call 0 is the GET of the person)
+        request_body = responses.calls[1].request.body
         request_data = json.loads(request_body.decode('utf-8'))
         assert request_data["org_id"] == org_id
 
@@ -971,6 +988,13 @@ class TestPersonOrganizationLinking:
         """Test linking person to organization when API fails"""
         person_id = 123
         org_id = 456
+
+        responses.add(
+            responses.GET,
+            f"{mock_service.base_url}/persons/{person_id}",
+            json={"success": True, "data": {"id": person_id, "org_id": None}},
+            status=200
+        )
 
         responses.add(
             responses.PUT,
@@ -991,6 +1015,13 @@ class TestPersonOrganizationLinking:
         """Test linking when API returns error"""
         person_id = 123
         org_id = 456
+
+        responses.add(
+            responses.GET,
+            f"{mock_service.base_url}/persons/{person_id}",
+            json={"success": True, "data": {"id": person_id, "org_id": None}},
+            status=200
+        )
 
         responses.add(
             responses.PUT,
@@ -1052,7 +1083,13 @@ class TestCreateDealWithLinking:
             status=200
         )
 
-        # Mock organization search by mb_id (not found)
+        # Mock organization search by mb_id (not found by search nor sweep)
+        responses.add(
+            responses.GET,
+            f"{base_url}/organizations/search",
+            json={"success": True, "data": {"items": []}},
+            status=200
+        )
         responses.add(
             responses.GET,
             f"{base_url}/organizations",
@@ -1072,7 +1109,13 @@ class TestCreateDealWithLinking:
             status=200
         )
 
-        # Mock linking advisor to organization
+        # Mock linking advisor to organization (GET of the person first: it has no org)
+        responses.add(
+            responses.GET,
+            f"{base_url}/persons/123",
+            json={"success": True, "data": {"id": 123, "name": "Test Advisor", "org_id": None}},
+            status=200
+        )
         responses.add(
             responses.PUT,
             f"{base_url}/persons/123",
@@ -1150,11 +1193,15 @@ class TestCreateDealWithLinking:
                       json={"success": True, "data": {"items": []}}, status=200)
         responses.add(responses.POST, f"{base_url}/persons",
                       json={"success": True, "data": {"id": 123, "name": "Test Advisor"}}, status=200)
+        responses.add(responses.GET, f"{base_url}/organizations/search",
+                      json={"success": True, "data": {"items": []}}, status=200)
         responses.add(responses.GET, f"{base_url}/organizations",
                       json={"success": True, "data": [],
                             "additional_data": {"pagination": {"more_items_in_collection": False}}}, status=200)
         responses.add(responses.POST, f"{base_url}/organizations",
                       json={"success": True, "data": {"id": 456, "name": "Test Organization"}}, status=200)
+        responses.add(responses.GET, f"{base_url}/persons/123",
+                      json={"success": True, "data": {"id": 123, "org_id": None}}, status=200)
         responses.add(responses.PUT, f"{base_url}/persons/123",
                       json={"success": True, "data": {"id": 123, "org_id": 456}}, status=200)
         responses.add(responses.POST, f"{base_url}/deals",
@@ -1194,7 +1241,13 @@ class TestCreateDealWithLinking:
             )
         )
 
-        # Mock organization search (not found)
+        # Mock organization search (not found by search nor sweep)
+        responses.add(
+            responses.GET,
+            f"{base_url}/organizations/search",
+            json={"success": True, "data": {"items": []}},
+            status=200
+        )
         responses.add(
             responses.GET,
             f"{base_url}/organizations",
