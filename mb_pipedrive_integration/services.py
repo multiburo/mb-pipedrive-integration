@@ -691,9 +691,16 @@ class PipedriveService:
         tie-break makes them converge on the same organization (the lowest id) instead of each
         using its own. The extra organization stays in Pipedrive for CX to merge; a warning is
         logged. If the re-read fails, the organization just created is used.
+
+        The re-read is the authoritative sweep, never organizations/search: the search index lags
+        (0.7-7 s in the sandbox) and can hold only one of two organizations created a moment
+        apart, so each worker would confirm its own and they would not converge. A new mb_id is
+        rare, so paying a full sweep here is cheap.
         """
+        field_hash = self._org_field_hash("mb_id")
+        wanted = str(mb_id).strip().lower()
         try:
-            matches = {org["id"]: org for org in self.find_organizations_by_mb_id(mb_id)}
+            matches = {org["id"]: org for org in self._sweep_organizations(field_hash, wanted, str(mb_id))}
         except PipedriveError as e:
             logger.warning(
                 f"Could not re-check mb_id={mb_id} after creating organization {created.get('id')}; "
@@ -746,7 +753,7 @@ class PipedriveService:
 
             if advisor_person and organization:
                 advisor_email = deal_data.advisor.email if deal_data.advisor else None
-                if self.config.is_internal_email(advisor_email):
+                if self.config.is_internal_email(advisor_email) or not deal_data.link_advisor_to_organization:
                     logger.info(
                         f"Advisor person {advisor_person['id']} is internal staff; not linking them to "
                         f"organization {organization['id']}"

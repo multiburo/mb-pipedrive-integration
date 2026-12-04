@@ -108,6 +108,10 @@ class DealData:
     multiexpediente_url: Optional[str] = None
     pipeline_id: Optional[int] = None
     stage_id: Optional[int] = None
+    # False: the caller knows the advisor is internal staff by something the library cannot see
+    # (e.g. an internal secondary email), so the advisor is never linked to the deal's organization.
+    # The organization still goes on the deal.
+    link_advisor_to_organization: bool = True
 
     def __post_init__(self) -> None:
         if not self.title or not self.title.strip():

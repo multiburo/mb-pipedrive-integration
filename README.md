@@ -151,10 +151,12 @@ created by name.
 
 There is no lock between "no organization has this `mb_id`" and `POST organizations`. Two workers
 resolving the same new `mb_id` at the same time can each create one. Right after creating it,
-`get_or_create_organization` looks the `mb_id` up again and applies the same tie-break, so both
-workers end up using the same organization (the lowest id) and a warning is logged; the extra,
-empty organization stays in Pipedrive for CX to merge. To avoid it altogether, serialize calls per
-`mb_id` in the consumer (e.g. `cache.add(f"pd-org:{mb_id}", ...)` around `create_deal`).
+`get_or_create_organization` re-reads the `mb_id` with the authoritative paginated sweep (never
+`organizations/search`, whose index lags and can hold only one of the two) and applies the same
+tie-break, so both workers end up using the same organization (the lowest id) and a warning is
+logged; the extra, empty organization stays in Pipedrive for CX to merge. To avoid it altogether,
+serialize calls per `mb_id` in the consumer (e.g. `cache.add(f"pd-org:{mb_id}", ...)` around
+`create_deal`).
 
 ### Optional settings
 
@@ -180,7 +182,9 @@ leading `@`; mb_ids are lower-cased.
 3. `link_person_to_organization(person_id, org_id, overwrite=False)` reads the person first and no
    longer moves a person who already belongs to another organization unless `overwrite=True`.
    `create_deal` always links with `overwrite=False`, and never links an advisor whose email is in
-   an internal domain.
+   an internal domain or when `DealData.link_advisor_to_organization` is `False` (new, default
+   `True`: for a caller that knows the advisor is internal by something the library cannot see,
+   such as a secondary email). The organization still goes on the deal.
 
 `find_organization_by_mb_id` and `find_organization_by_custom_field` keep returning `None` on
 errors; `find_organization_by_mb_id_or_raise` propagates them. The deal owner is not set by the
