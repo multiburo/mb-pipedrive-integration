@@ -679,6 +679,26 @@ class TestCreateDealOrganization:
         assert not calls("PUT")
 
     @responses.activate
+    def test_caller_flag_keeps_an_advisor_unlinked_but_the_org_on_the_deal(self, svc):
+        """Review P2: the caller knows the advisor is internal by something the library cannot see
+        (an internal secondary email): the org stays on the deal, the advisor is not linked."""
+        add_person_flow(svc)
+        add_search(svc, {"id": 10, "custom_fields": ["uuid-a"]})
+        add_org(svc, 10, "uuid-a")
+        add_deal_flow(svc)
+
+        deal = make_deal(advisor_email="asesor@inmo.mx")
+        deal.link_advisor_to_organization = False
+        assert svc.create_deal(deal)["id"] == 789
+
+        assert body(posted("/deals")[0])["org_id"] == 10
+        assert not calls("GET", "/persons/123")
+        assert not calls("PUT")
+
+    def test_link_advisor_to_organization_defaults_to_true(self):
+        assert make_deal().link_advisor_to_organization is True
+
+    @responses.activate
     def test_advisor_in_other_org_is_not_moved(self, svc):
         add_person_flow(svc)
         add_search(svc, {"id": 10, "custom_fields": ["uuid-a"]})
@@ -1121,10 +1141,8 @@ class TestConcurrentCreate:
     def test_created_org_yields_to_one_created_concurrently(self, svc, caplog):
         """Another worker created org 50 for the same mb_id between our lookup and our POST."""
         add_search(svc)  # first lookup: nothing
-        add_search(svc, {"id": 50, "custom_fields": ["uuid-a"]}, {"id": 77, "custom_fields": ["uuid-a"]})
         add_sweep(svc, [])
-        add_org(svc, 50, "uuid-a")
-        add_org(svc, 77, "uuid-a")
+        add_sweep(svc, [{"id": 50, H: "uuid-a"}, {"id": 77, H: "uuid-a"}])  # re-check after the POST
         add_org_post(svc, 77)
 
         with caplog.at_level(logging.WARNING, logger="mb_pipedrive_integration.services"):
@@ -1133,6 +1151,44 @@ class TestConcurrentCreate:
         assert result["id"] == 50
         assert len(posted("/organizations")) == 1
         assert "using 50" in caplog.text
+
+    @responses.activate
+    def test_recheck_ignores_a_search_index_that_only_has_our_org(self, svc):
+        """Review P1: the index may hold only the org this worker created (77) while the listing
+        already has the other worker's (50). The re-check must not trust the index, or each worker
+        keeps its own org and their deals split between the duplicates."""
+        add_search(svc)  # first lookup: nothing
+        add_search(svc, {"id": 77, "custom_fields": ["uuid-a"]})  # lagging index: only ours
+        add_org(svc, 77, "uuid-a")
+        add_sweep(svc, [])
+        add_sweep(svc, [{"id": 50, H: "uuid-a"}, {"id": 77, H: "uuid-a"}])
+        add_org_post(svc, 77)
+
+        assert svc.get_or_create_organization(ORG)["id"] == 50
+        assert len(calls("GET", "/organizations/search")) == 1  # only the first lookup
+        assert not calls("GET", "/organizations/77")
+
+    @responses.activate
+    def test_two_workers_converge_on_the_lowest_id(self, svc):
+        """Worker A created 50 and re-checked before B's POST; B created 77: both end on 50."""
+        # worker A
+        add_search(svc)
+        add_sweep(svc, [])
+        add_sweep(svc, [{"id": 50, H: "uuid-a"}])
+        responses.add(
+            responses.POST,
+            url(svc, "organizations"),
+            json={"success": True, "data": {"id": 50, "name": "Inmobiliaria", H: "uuid-a"}},
+        )
+        assert svc.get_or_create_organization(ORG)["id"] == 50
+
+        # worker B: its first lookup ran before A's POST, so it also found nothing
+        responses.reset()
+        add_search(svc)
+        add_sweep(svc, [])
+        add_sweep(svc, [{"id": 50, H: "uuid-a"}, {"id": 77, H: "uuid-a"}])
+        add_org_post(svc, 77)
+        assert svc.get_or_create_organization(ORG)["id"] == 50
 
     @responses.activate
     def test_recheck_sees_only_itself(self, svc):
@@ -1145,8 +1201,8 @@ class TestConcurrentCreate:
     @responses.activate
     def test_recheck_failure_keeps_created_org(self, svc):
         add_search(svc)
-        responses.add(responses.GET, url(svc, "organizations/search"), json={"error": "x"}, status=500)
         add_sweep(svc, [])
+        responses.add(responses.GET, url(svc, "organizations"), json={"error": "x"}, status=500)
         add_org_post(svc, 77)
 
         assert svc.get_or_create_organization(ORG)["id"] == 77

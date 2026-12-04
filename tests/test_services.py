@@ -930,8 +930,8 @@ class TestPipedriveService:
         assert result is not None
         assert result["id"] == 600
         assert result["name"] == "New Org"
-        # Search + sweep + create, then search + sweep again to settle a concurrent create
-        assert len(responses.calls) == 5
+        # Search + sweep + create, then an authoritative sweep (never search) to settle a concurrent create
+        assert len(responses.calls) == 4
 
     @responses.activate
     def test_get_or_create_organization_no_mb_id_returns_none(self, mock_service):
