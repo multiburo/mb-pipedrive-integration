@@ -44,17 +44,22 @@ class PipedriveService:
             endpoint: str,
             data: Optional[dict[str, Any]] = None,
             max_retries: int = 3,
-            retry_network_errors: bool = True,
+            retry_network_errors: Optional[bool] = None,
     ) -> Optional[Dict[str, Any]]:
         """
         Make a request to Pipedrive API with retry logic and proper error handling.
 
-        retry_network_errors=False is for non-idempotent requests (POST organizations, POST deals):
-        a read timeout or a dropped connection may happen after Pipedrive already processed the
-        request, so resending it could create a duplicate. Those requests only retry a 429 (which
-        Pipedrive did not process) and a connect timeout (the request never left); any other
-        timeout or connection error raises PipedriveNetworkError right away.
+        retry_network_errors=False is for non-idempotent requests: a read timeout or a dropped
+        connection may happen after Pipedrive already processed the request, so resending it could
+        create a duplicate (an organization, a deal, a person, a product line that changes the deal
+        value, a note, an activity). Those requests only retry a 429 (which Pipedrive did not
+        process) and a connect timeout (the request never left); any other timeout or connection
+        error raises PipedriveNetworkError right away.
+
+        By default (None) every POST is non-idempotent and is not resent; GET, PUT and DELETE are.
         """
+        if retry_network_errors is None:
+            retry_network_errors = method.upper() != "POST"
         url = f"{self.base_url}/{endpoint}"
         # Token goes in a header, never in the URL, so request errors cannot echo it.
         # Redirects are not followed: requests would resend this header to the new host
@@ -546,7 +551,15 @@ class PipedriveService:
                     candidate_ids.append(org_id)
 
             for org_id in candidate_ids:
-                org = self._org_lookup_request(f"organizations/{org_id}", term).get("data")
+                try:
+                    org = self._org_lookup_request(f"organizations/{org_id}", term).get("data")
+                except PipedriveOrganizationLookupError as e:
+                    if e.status_code not in (404, 410):
+                        raise
+                    # Gone for good (purged) but still in a stale index: not a match. The other
+                    # candidates, or the sweep, still decide.
+                    logger.info(f"Organization {org_id} matches mb_id={term} in search but no longer exists; ignoring it")
+                    continue
                 if not isinstance(org, dict):
                     raise PipedriveOrganizationLookupError(
                         f"Organization {org_id} could not be loaded to confirm its mb_id",
@@ -690,7 +703,9 @@ class PipedriveService:
         mb_id at once can each create one. Re-reading and applying the same deterministic
         tie-break makes them converge on the same organization (the lowest id) instead of each
         using its own. The extra organization stays in Pipedrive for CX to merge; a warning is
-        logged. If the re-read fails, the organization just created is used.
+        logged. If the re-read fails it raises PipedriveOrganizationLookupError instead of
+        settling on its own organization: the caller retries and the next lookup converges. No deal
+        was created; the organization just created stays (empty) for CX to merge.
 
         The re-read is the authoritative sweep, never organizations/search: the search index lags
         (0.7-7 s in the sandbox) and can hold only one of two organizations created a moment
@@ -701,12 +716,19 @@ class PipedriveService:
         wanted = str(mb_id).strip().lower()
         try:
             matches = {org["id"]: org for org in self._sweep_organizations(field_hash, wanted, str(mb_id))}
-        except PipedriveError as e:
+        except PipedriveOrganizationLookupError as e:
             logger.warning(
                 f"Could not re-check mb_id={mb_id} after creating organization {created.get('id')}; "
-                f"using it: {e}"
+                f"not using it so this worker cannot diverge from a concurrent one: {e}"
             )
-            return created
+            raise PipedriveOrganizationLookupError(
+                f"Organization {created.get('id')} was created but mb_id={mb_id} could not be re-checked: "
+                f"{e.args[0] if e.args else e}",
+                mb_id=mb_id,
+                reason=e.reason,
+                status_code=e.status_code,
+                response_data=e.response_data,
+            ) from e
 
         matches.setdefault(created["id"], created)
         if len(matches) == 1:

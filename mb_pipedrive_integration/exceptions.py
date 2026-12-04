@@ -75,8 +75,9 @@ class PipedriveOrganizationLookupError(PipedriveAPIError):
 
     Raised when the lookup itself failed (HTTP error, success=false, network error, missing
     org_mb_id mapping) or when the lookup confirmed there is none and creating it failed.
-    When this is raised no organization was created and, from create_deal, no deal was
-    created either, so it is safe to retry.
+    When this is raised no deal was created, so it is safe to retry. No organization was
+    created either, except when the re-check right after creating one failed: that (empty)
+    organization stays, and the retry's lookup finds it and converges on the lowest id.
 
     reason is one of:
       - "lookup_failed": HTTP 3xx/4xx/5xx, success=false or an unusable page

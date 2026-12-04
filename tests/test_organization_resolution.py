@@ -1046,6 +1046,62 @@ class TestNonIdempotentPostsAreNotResent:
         assert svc.create_deal(make_deal(org=None)) is None
         assert len(posted("/deals")) == 1
 
+    @pytest.mark.parametrize(
+        "error", [requests.exceptions.ReadTimeout(), requests.exceptions.ConnectionError()]
+    )
+    @pytest.mark.parametrize(
+        "path, call",
+        [
+            ("persons", lambda svc: svc.create_person("Asesor", email="asesor@inmo.mx")),
+            ("deals/789/products", lambda svc: svc.attach_product_to_deal(789, 5, item_price=100)),
+            ("activities", lambda svc: svc.create_activity("Llamar", "call", deal_id=789)),
+        ],
+    )
+    @responses.activate
+    def test_every_post_is_not_resent_by_default(self, svc, path, call, error):
+        """Review: a resent person, product line (changes the deal value) or activity duplicates it."""
+        responses.add(responses.POST, url(svc, path), body=error)
+        responses.add(responses.POST, url(svc, path), json={"success": True, "data": {"id": 1}})
+
+        try:
+            call(svc)
+        except PipedriveError:
+            pass
+
+        assert len(posted(f"/{path}")) == 1
+
+    @responses.activate
+    def test_note_post_timeout_is_not_resent(self, svc):
+        responses.add(responses.POST, url(svc, "notes"), body=requests.exceptions.ReadTimeout())
+        responses.add(responses.POST, url(svc, "notes"), json={"success": True, "data": {"id": 1}})
+
+        deal = make_deal()
+        deal.property_address = "Calle 1, CDMX"
+        deal.multiexpediente_url = "https://multiexpediente.invalid/folder/1"
+        try:
+            svc._add_deal_notes(789, deal)
+        except PipedriveError:
+            pass
+
+        assert len(posted("/notes")) == 1
+
+    @responses.activate
+    def test_post_connect_timeout_is_still_retried(self, svc):
+        """A connect timeout never reached Pipedrive: resending a POST is safe."""
+        responses.add(responses.POST, url(svc, "persons"), body=requests.exceptions.ConnectTimeout())
+        responses.add(responses.POST, url(svc, "persons"), json={"success": True, "data": {"id": 123}})
+
+        assert svc.create_person("Asesor", email="asesor@inmo.mx")["id"] == 123
+        assert len(posted("/persons")) == 2
+
+    @responses.activate
+    def test_put_timeout_is_still_retried(self, svc):
+        responses.add(responses.PUT, url(svc, "persons/123"), body=requests.exceptions.ReadTimeout())
+        add_person_put(svc, 123, 10)
+
+        assert svc._make_request("PUT", "persons/123", {"org_id": 10})["success"] is True
+        assert len(calls("PUT", "/persons/123")) == 2
+
     @responses.activate
     def test_get_timeout_is_still_retried(self, svc):
         responses.add(
@@ -1056,6 +1112,37 @@ class TestNonIdempotentPostsAreNotResent:
 
         assert [org["id"] for org in svc.find_organizations_by_mb_id("uuid-a")] == [10]
         assert len(calls("GET", "/organizations/search")) == 2
+
+
+class TestPurgedCandidates:
+    """Review: a search candidate that answers 404/410 (purged, still in a stale index) is not a
+    match; it must not block the whole mb_id."""
+
+    @pytest.mark.parametrize("status", [404, 410])
+    @responses.activate
+    def test_purged_candidate_is_skipped_and_the_valid_one_used(self, svc, status):
+        add_search(svc, {"id": 5, "custom_fields": ["uuid-a"]}, {"id": 7, "custom_fields": ["uuid-a"]})
+        responses.add(responses.GET, url(svc, "organizations/5"), json={"success": False, "error": "gone"}, status=status)
+        add_org(svc, 7, "uuid-a")
+
+        assert [org["id"] for org in svc.find_organizations_by_mb_id("uuid-a")] == [7]
+        assert not calls("GET", "/organizations")
+
+    @responses.activate
+    def test_only_candidate_purged_falls_back_to_the_sweep(self, svc):
+        add_search(svc, {"id": 5, "custom_fields": ["uuid-a"]})
+        responses.add(responses.GET, url(svc, "organizations/5"), json={"success": False}, status=404)
+        add_sweep(svc, [{"id": 9, H: "uuid-a"}])
+
+        assert [org["id"] for org in svc.find_organizations_by_mb_id("uuid-a")] == [9]
+
+    @responses.activate
+    def test_other_confirmation_errors_still_fail_closed(self, svc):
+        add_search(svc, {"id": 5, "custom_fields": ["uuid-a"]})
+        responses.add(responses.GET, url(svc, "organizations/5"), json={"error": "x"}, status=500)
+
+        with pytest.raises(PipedriveOrganizationLookupError):
+            svc.find_organizations_by_mb_id("uuid-a")
 
 
 class TestDeletedOrganizations:
@@ -1198,12 +1285,44 @@ class TestConcurrentCreate:
 
         assert svc.get_or_create_organization(ORG)["id"] == 77
 
+    @pytest.mark.parametrize(
+        "failure, reason",
+        [({"json": {"error": "x"}, "status": 500}, "lookup_failed"), ({"json": {"error": "rate"}, "status": 429}, "network")],
+    )
     @responses.activate
-    def test_recheck_failure_keeps_created_org(self, svc):
+    def test_recheck_failure_raises_instead_of_keeping_its_own_org(self, svc, failure, reason):
+        """Review: keeping its own org when the re-check fails (e.g. a 429) can leave two workers on
+        different orgs. It raises a retryable lookup error instead: no deal was created."""
+        add_search(svc)
+        add_sweep(svc, [])
+        responses.add(responses.GET, url(svc, "organizations"), **failure)
+        add_org_post(svc, 77)
+
+        with pytest.raises(PipedriveOrganizationLookupError) as excinfo:
+            svc.get_or_create_organization(ORG)
+
+        assert excinfo.value.reason == reason
+        assert excinfo.value.mb_id == "uuid-a"
+        assert len(posted("/organizations")) == 1
+
+    @responses.activate
+    def test_retry_after_a_failed_recheck_converges(self, svc):
+        """The next attempt finds the org it created (and a concurrent one) and takes the lowest id."""
+        add_search(svc)
+        add_sweep(svc, [{"id": 50, H: "uuid-a"}, {"id": 77, H: "uuid-a"}])
+
+        assert svc.get_or_create_organization(ORG)["id"] == 50
+        assert not posted("/organizations")
+
+    @responses.activate
+    def test_recheck_failure_makes_create_deal_raise_without_posting_a_deal(self, svc):
+        add_person_flow(svc)
         add_search(svc)
         add_sweep(svc, [])
         responses.add(responses.GET, url(svc, "organizations"), json={"error": "x"}, status=500)
         add_org_post(svc, 77)
+        add_deal_flow(svc)
 
-        assert svc.get_or_create_organization(ORG)["id"] == 77
-        assert len(posted("/organizations")) == 1
+        with pytest.raises(PipedriveOrganizationLookupError):
+            svc.create_deal(make_deal())
+        assert not posted("/deals")

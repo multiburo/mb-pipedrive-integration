@@ -137,15 +137,18 @@ created by name.
 - When several organizations share the `mb_id`, the one whose value is exactly that single id
   wins, then the lowest id. A warning is logged.
 - Deleted organizations (`active_flag` false) are never used, even while the search index still
-  returns them (e.g. the organization CX absorbed in a merge).
+  returns them (e.g. the organization CX absorbed in a merge). A search candidate that answers
+  404/410 (purged) is skipped too; the other candidates or the sweep decide.
 - `PIPEDRIVE_CUSTOM_FIELDS["org_mb_id"]` is required for any of this. Without it,
   `get_or_create_organization` raises `PipedriveOrganizationLookupError(reason="config")`, and
   `create_deal` logs an error and creates the deal without an organization (retrying would never
   succeed). Make sure every environment defines it.
-- `POST organizations` and `POST deals` are not resent after a read timeout or a dropped
-  connection (only after a 429 or a connect timeout), because Pipedrive may already have processed
-  them. A lost `POST organizations` raises `reason="create_failed"`; the next attempt finds the
-  organization by `mb_id`. A lost `POST deals` makes `create_deal` return `None`.
+- No `POST` is resent after a read timeout or a dropped connection (only after a 429 or a connect
+  timeout), because Pipedrive may already have processed it: a resent person, product line (which
+  changes the deal value), note or activity would be duplicated. `GET`, `PUT` and `DELETE` keep
+  retrying. A lost `POST organizations` raises `reason="create_failed"`; the next attempt finds the
+  organization by `mb_id`. A lost `POST deals` (or `POST persons` while building the deal) makes
+  `create_deal` return `None`.
 
 #### Known limitation: concurrent creation
 
@@ -154,7 +157,9 @@ resolving the same new `mb_id` at the same time can each create one. Right after
 `get_or_create_organization` re-reads the `mb_id` with the authoritative paginated sweep (never
 `organizations/search`, whose index lags and can hold only one of the two) and applies the same
 tie-break, so both workers end up using the same organization (the lowest id) and a warning is
-logged; the extra, empty organization stays in Pipedrive for CX to merge. To avoid it altogether,
+logged; the extra, empty organization stays in Pipedrive for CX to merge. If that re-read fails
+(e.g. a 429), it raises a retryable `PipedriveOrganizationLookupError` instead of keeping its own
+organization: no deal was created and the retry converges. To avoid it altogether,
 serialize calls per `mb_id` in the consumer (e.g. `cache.add(f"pd-org:{mb_id}", ...)` around
 `create_deal`).
 
