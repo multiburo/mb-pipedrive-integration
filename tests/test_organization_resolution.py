@@ -834,7 +834,7 @@ class TestCompatibility:
             is PipedriveOrganizationLookupError
         )
         assert "PipedriveOrganizationLookupError" in mb_pipedrive_integration.__all__
-        assert mb_pipedrive_integration.__version__ == "1.3.0"
+        assert mb_pipedrive_integration.__version__ == "1.4.0"
 
     def test_lookup_error_default_reason(self):
         assert PipedriveOrganizationLookupError("x").reason == "lookup_failed"

@@ -112,6 +112,11 @@ class DealData:
     # (e.g. an internal secondary email), so the advisor is never linked to the deal's organization.
     # The organization still goes on the deal.
     link_advisor_to_organization: bool = True
+    # Extra deal fields sent ONLY when the deal is created (POST /deals), never on a later update, so
+    # a value someone changes by hand in Pipedrive is not overwritten. Keyed by the logical name used
+    # in PipedriveConfig.custom_fields (e.g. {"advisor_commission_status": "125"}); a monetary field's
+    # currency goes as "<name>_currency". Names without a mapping are skipped with a warning.
+    custom_fields: Optional[Dict[str, Any]] = None
 
     def __post_init__(self) -> None:
         if not self.title or not self.title.strip():

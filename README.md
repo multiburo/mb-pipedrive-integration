@@ -195,6 +195,24 @@ leading `@`; mb_ids are lower-cased.
 errors; `find_organization_by_mb_id_or_raise` propagates them. The deal owner is not set by the
 library.
 
+## Fields set only when a deal is created (since 1.4.0)
+
+`DealData.custom_fields` takes extra deal fields, keyed by the logical names of
+`PIPEDRIVE_CUSTOM_FIELDS`. They go only in the `POST /deals` that creates the deal and are never
+sent on a later update, so a value changed by hand in Pipedrive is not overwritten. A monetary
+field's currency goes as `<name>_currency`. A name without a mapping is skipped with a warning
+and the deal is still created.
+
+```python
+PIPEDRIVE_CUSTOM_FIELDS = {..., "advisor_commission_status": "<field key>"}
+
+DealData(..., custom_fields={
+    "advisor_commission_status": "125",
+    "advisor_commission_paid_amount": 0,
+    "advisor_commission_paid_amount_currency": "MXN",
+})
+```
+
 ## Development
 
 ### Running Tests
