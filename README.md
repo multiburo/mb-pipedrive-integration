@@ -203,11 +203,16 @@ sent on a later update, so a value changed by hand in Pipedrive is not overwritt
 field's currency goes as `<name>_currency`. A name without a mapping is skipped with a warning
 and the deal is still created.
 
+Pipedrive rejects the whole deal (HTTP 400) when a key does not exist in the account, so if the
+`POST /deals` fails with a 400 the deal is posted once more without these fields and an error is
+logged. A wrong option id is not rejected: Pipedrive leaves that field empty without an error, so
+check the option ids against `GET /dealFields` before configuring them.
+
 ```python
 PIPEDRIVE_CUSTOM_FIELDS = {..., "advisor_commission_status": "<field key>"}
 
 DealData(..., custom_fields={
-    "advisor_commission_status": "125",
+    "advisor_commission_status": "<option id>",
     "advisor_commission_paid_amount": 0,
     "advisor_commission_paid_amount_currency": "MXN",
 })

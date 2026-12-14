@@ -100,3 +100,58 @@ def test_later_updates_never_send_creation_fields(service):
     for call in responses.calls:
         body = json.loads(call.request.body or "{}")
         assert not {"status_hash", "amount_hash", "amount_hash_currency", "payment_hash"} & body.keys()
+
+
+INVALID_FIELD_400 = {"success": False, "error": "Invalid field(s) in the payload: status_hash", "code": "ERR_SCHEMA_VALIDATION_FAILED"}
+
+
+def _deal_post_bodies():
+    return [
+        json.loads(c.request.body)
+        for c in responses.calls
+        if c.request.method == "POST" and c.request.url.endswith("/deals")
+    ]
+
+
+@responses.activate
+def test_a_400_retries_once_without_the_creation_fields(service, caplog):
+    responses.add(responses.POST, f"{service.base_url}/deals", json=INVALID_FIELD_400, status=400)
+    _mock_deal_post(service.base_url)
+
+    deal = service.create_deal(DealData(title="1", folder_number=1, folder_id="f-1", custom_fields=COMMISSION_FIELDS))
+
+    assert deal == {"id": 789}
+    first, second = _deal_post_bodies()
+    assert first["status_hash"] == "125" and first["folder_hash"] == 1
+    assert not {"status_hash", "amount_hash", "amount_hash_currency", "payment_hash"} & set(second)
+    assert second["folder_hash"] == 1 and second["folder_id_hash"] == "f-1"
+    assert any(r.levelname == "ERROR" and "creation-only fields" in r.message for r in caplog.records)
+
+
+@responses.activate
+def test_a_400_without_creation_fields_is_not_retried(service):
+    responses.add(responses.POST, f"{service.base_url}/deals", json=INVALID_FIELD_400, status=400)
+
+    assert service.create_deal(DealData(title="1", folder_number=1, folder_id="f-1")) is None
+    assert len(_deal_post_bodies()) == 1
+
+
+@responses.activate
+def test_a_failed_retry_returns_none_without_a_third_post(service):
+    responses.add(responses.POST, f"{service.base_url}/deals", json=INVALID_FIELD_400, status=400)
+    responses.add(responses.POST, f"{service.base_url}/deals", json=INVALID_FIELD_400, status=400)
+
+    deal = service.create_deal(DealData(title="1", folder_number=1, folder_id="f-1", custom_fields=COMMISSION_FIELDS))
+
+    assert deal is None
+    assert len(_deal_post_bodies()) == 2
+
+
+@responses.activate
+def test_a_server_error_is_not_retried_without_the_fields(service):
+    responses.add(responses.POST, f"{service.base_url}/deals", json={"success": False}, status=500)
+
+    deal = service.create_deal(DealData(title="1", folder_number=1, folder_id="f-1", custom_fields=COMMISSION_FIELDS))
+
+    assert deal is None
+    assert all("status_hash" in body for body in _deal_post_bodies())
