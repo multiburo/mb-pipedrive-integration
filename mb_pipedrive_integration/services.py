@@ -802,6 +802,9 @@ class PipedriveService:
             # Add custom fields if configured
             custom_fields = self.config.custom_fields or {}
 
+            # Creation-only fields are merged in right before the POST (see below)
+            creation_fields = self._map_deal_custom_fields(deal_data)
+
             if custom_fields.get("folder_number"):
                 pipedrive_deal_data[custom_fields["folder_number"]] = deal_data.folder_number
 
@@ -821,8 +824,7 @@ class PipedriveService:
                 pipedrive_deal_data[custom_fields["multiexpediente_url"]] = deal_data.multiexpediente_url
 
             # Create the deal
-            # Not resent on a timeout: the first POST may have created the deal
-            response = self._make_request("POST", "deals", pipedrive_deal_data, retry_network_errors=False)
+            response = self._post_deal(pipedrive_deal_data, creation_fields, deal_data.title)
 
             if response and response.get("success"):
                 created_deal = response["data"]
@@ -843,6 +845,55 @@ class PipedriveService:
         except (PipedriveAPIError, PipedriveNetworkError) as e:
             logger.error(f"Error creating deal in Pipedrive: {str(e)}")
             return None
+
+    def _post_deal(
+        self, deal_payload: Dict[str, Any], creation_fields: Dict[str, Any], title: str
+    ) -> Optional[Dict[str, Any]]:
+        """POST /deals with the creation-only fields, falling back to the deal without them.
+
+        The fields in deal_payload (folder number, persons...) win over a creation-only field
+        mapped to the same key. Pipedrive rejects the whole deal with a 400 when any key in the
+        payload does not exist (e.g. a mistyped field key in the configuration), so on a 400 the
+        deal is posted once more without the creation-only fields: a bad optional field must not
+        block every new deal. A 400 means nothing was created, so the retry cannot duplicate it.
+        Not resent on a timeout: the first POST may have created the deal.
+        """
+        try:
+            return self._make_request(
+                "POST", "deals", {**creation_fields, **deal_payload}, retry_network_errors=False
+            )
+        except PipedriveAPIError as e:
+            if e.status_code != 400 or not creation_fields:
+                raise
+            logger.error(
+                f"Pipedrive rejected deal '{title}' with the creation-only fields "
+                f"{sorted(creation_fields)} ({e}: {e.response_data}); creating it without them. "
+                f"Check their keys in config.custom_fields"
+            )
+            return self._make_request("POST", "deals", deal_payload, retry_network_errors=False)
+
+    def _map_deal_custom_fields(self, deal_data: DealData) -> Dict[str, Any]:
+        """Translate DealData.custom_fields (logical names) to Pipedrive field keys.
+
+        "<name>_currency" follows the mapping of "<name>" (Pipedrive's "<key>_currency" for a
+        monetary field). A name with no mapping in config.custom_fields is skipped with a warning
+        rather than failing the deal, so a missing environment variable never blocks a deal.
+        """
+        mapping = self.config.custom_fields or {}
+        mapped: Dict[str, Any] = {}
+        for name, value in (deal_data.custom_fields or {}).items():
+            key = mapping.get(name)
+            if not key and name.endswith("_currency"):
+                base_key = mapping.get(name[: -len("_currency")])
+                key = f"{base_key}_currency" if base_key else None
+            if not key:
+                logger.warning(
+                    f"No mapping for deal custom field '{name}' in config.custom_fields; "
+                    f"deal '{deal_data.title}' is created without it"
+                )
+                continue
+            mapped[key] = value
+        return mapped
 
     def _person_for_deal(self, role: str, contact: Optional[PersonData]) -> Optional[Dict[str, Any]]:
         """Resolve a deal participant; raises when it cannot, so a deal is never created missing one."""
